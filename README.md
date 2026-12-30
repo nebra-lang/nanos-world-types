@@ -9,6 +9,9 @@ Types-only package: it emits no Lua. The declarations are auto-discovered from
 
 ## Install
 
+Needs Nebra 0.6.0 or newer. Older versions stop with an unhandled exception when they read these declarations, so run
+`nebra upgrade` first.
+
 ```bash
 nebra add github:nebra-lang/nanos-world-types
 ```
