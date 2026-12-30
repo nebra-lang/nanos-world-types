@@ -27,7 +27,7 @@ const PRIMITIVE_MAP = {
     'float': 'number', 'double': 'number', 'number': 'number',
     'boolean': 'boolean', 'bool': 'boolean',
     'string': 'string', 'str': 'string',
-    'table': 'any', 'function': 'any', 'callback': 'any',
+    'table': 'any', 'function': 'function', 'callback': 'function',
     'any': 'any', 'void': 'nil', 'nil': 'nil',
 };
 
@@ -38,7 +38,7 @@ const STRING_ALIASES = /(Path|Asset|Engine|Permission|Authority)$/;
 //   - "server" / "client" → matching side
 //   - "both"              → `shared` (Nebra models shared as its own bit, not the union of client+server)
 //   - "both-net-authority-first" → also shared (still callable on both, just with auth precedence)
-//   - "authority" / "network-authority" → null (ambiguous — whoever owns the entity);
+//   - "authority" / "network-authority" → null (ambiguous - whoever owns the entity);
 //     members carrying this stay unannotated so they remain reachable.
 const AUTHORITY_TO_SIDE = {
     'server': 'server',
@@ -64,11 +64,14 @@ function memberSideLine(indent, authority) {
 
 // Picks the side label to put on the class declaration itself. Returns a side
 // string only when EVERY recorded authority on the class collapses to the same
-// bucket — so a class whose top-level + every member is `server` (e.g.
+// bucket - so a class whose top-level + every member is `server` (e.g.
 // Database) ends up with `@side(server)` on the class, making `new Database(...)`
 // from a client file a side error. Mixed classes (Player has both/server/client
 // methods) get no class-level annotation and stay reachable as a type.
+//
+// A class nanos lists as `client` does not exist on the server at all, whatever its members say.
 function pickClassSide(klass) {
+    if (klass.authority === 'client') return 'client';
     const authorities = [];
     if (klass.authority) authorities.push(klass.authority);
     for (const k of ['functions', 'static_functions', 'constructors', 'operators', 'properties', 'static_properties']) {
@@ -115,7 +118,7 @@ function mapType(raw) {
     const lower = t.toLowerCase();
     if (PRIMITIVE_MAP[lower] !== undefined) return PRIMITIVE_MAP[lower];
 
-    // Known declared type — keep as-is. CRITICAL: this MUST come before the
+    // Known declared type - keep as-is. CRITICAL: this MUST come before the
     // STRING_ALIASES regex check, otherwise enums like `DatabaseEngine` get
     // swallowed by the `*Engine` rule and emitted as `string` instead of the
     // real enum, breaking type-checked constructor / parameter signatures.
@@ -124,9 +127,77 @@ function mapType(raw) {
     if (STRING_ALIASES.test(t)) return 'string';
 
     // Unknown identifier (e.g. Text3DAlignCamera referenced in Text3D.json
-    // but never declared) — fall back to `any` so the generated file stays
+    // but never declared) - fall back to `any` so the generated file stays
     // well-formed.
     return 'any';
+}
+
+// The type of a parameter, a return value or an entry of a table. A table whose entries are
+// documented becomes a structure type, and a callback whose parameters are documented a function
+// type; an entry with a default value can be left out. A table documented with `...` has further
+// entries nobody lists, so it stays `any`.
+function valueType(value) {
+    const raw = String(value.type || '').trim();
+    const properties = value.table_properties || [];
+    const isComplete = properties.every(property => property.name && property.name !== '...');
+    if (properties.length > 0 && isComplete && /^table(\[\])?\??$/.test(raw)) {
+        const suffix = raw.slice('table'.length);
+        return `{ ${properties.map(structureField).join(', ')} }${suffix}`;
+    }
+    if (value.function_parameters && raw === 'function') return callbackType(value.function_parameters);
+    return mapType(raw);
+}
+
+function structureField(property) {
+    const optional = property.name.endsWith('?') || 'default' in property;
+    let type = valueType(property);
+    if (optional && !type.endsWith('?')) type += '?';
+    const name = property.name.replace(/\?$/, '');
+    return `${/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !NEBRA_KEYWORDS.has(name) ? name : `[${JSON.stringify(name)}]`}: ${type}`;
+}
+
+// The contracts describing the tables the functions of the current declaration take, by name.
+// A contract rejects an entry it does not have, which finds a misspelled option.
+const CONTRACTS = new Map();
+
+function pascalCase(name) {
+    return String(name).split(/[^A-Za-z0-9]+/).map(part => part.charAt(0).toUpperCase() + part.slice(1)).join('');
+}
+
+// The type of a parameter. A table whose entries are documented is described by a contract named
+// after the function taking it, such as `CharacterPlayAnimationOptions`.
+function parameterType(parameter, owner) {
+    const type = valueType(parameter);
+    if (!type.startsWith('{')) return type;
+
+    const suffix = pascalCase(parameter.name);
+    const name = owner.endsWith(suffix) ? owner : owner + suffix;
+    const fields = parameter.table_properties.map(property => {
+        const doc = emitDoc('    ', property.description);
+        const isOptional = property.name.endsWith('?') || 'default' in property;
+        const fieldName = property.name.replace(/\?$/, '');
+        const fieldType = parameterType({ ...property, name: fieldName }, name);
+        return `${doc}    ${fieldName}: ${fieldType}${isOptional && !fieldType.endsWith('?') ? '?' : ''}`;
+    });
+    CONTRACTS.set(name, [`declare contract ${name}`, ...fields, 'end'].join('\n'));
+    return name + type.slice(type.lastIndexOf('}') + 1);
+}
+
+// A declaration, below the contracts its functions take.
+function withContracts(declaration) {
+    const contracts = [...CONTRACTS.values()];
+    CONTRACTS.clear();
+    return [...contracts, declaration].join('\n\n');
+}
+
+function callbackType(parameters) {
+    const types = parameters.map(parameter => {
+        const raw = String(parameter.type);
+        if (raw.endsWith('...')) return `...${mapType(raw.slice(0, -3))}`;
+        const type = valueType(parameter);
+        return parameter.name.endsWith('?') && !type.endsWith('?') ? `${type}?` : type;
+    });
+    return `((${types.join(', ')}) -> any)`;
 }
 
 function collectKnownTypes(index) {
@@ -163,7 +234,7 @@ function emitDoc(indent, desc) {
 
 // The LuaCATS doc of a function: its description, then a @param line per described
 // parameter and a @return line per described return value.
-function emitSignatureDoc(indent, fn) {
+function emitSignatureDoc(indent, fn, owner) {
     const lines = [];
     const doc = emitDoc(indent, fn.description || fn.description_long);
     if (doc) lines.push(doc.trimEnd());
@@ -172,26 +243,34 @@ function emitSignatureDoc(indent, fn) {
         const description = cleanDesc(p.description).replace(/\n+/g, ' ');
         if (!description) continue;
         const name = (p.name || '').endsWith('...') ? '...' : safeIdent(p.name);
-        lines.push(`${indent}--- @param ${name} ${mapType(p.type)} ${description}`);
+        lines.push(`${indent}--- @param ${name} ${parameterType(p, owner)} ${description}`);
     }
 
     for (const r of fn.return || []) {
         const description = cleanDesc(r.description).replace(/\n+/g, ' ');
         if (!description) continue;
-        lines.push(`${indent}--- @return ${mapType(r.type)} ${description}`);
+        lines.push(`${indent}--- @return ${valueType(r)} ${description}`);
+        lines.push(...propertyDocs(indent, r));
     }
 
     return lines.join('\n');
 }
 
-function paramSignature(params) {
+// One line per documented entry of a table, below the return value it describes.
+function propertyDocs(indent, value) {
+    return (value.table_properties || [])
+        .filter(property => property.name && cleanDesc(property.description))
+        .map(property => `${indent}--- - ${property.name}: ${cleanDesc(property.description).replace(/\n+/g, ' ')}`);
+}
+
+function paramSignature(params, owner) {
     if (!params || params.length === 0) return '';
     return params.map(p => {
         const isVariadic = (p.name || '').endsWith('...');
         if (isVariadic) {
             return `...: ${mapType(p.type)}`;
         }
-        let t = mapType(p.type);
+        let t = parameterType(p, owner);
         const optional = 'default' in p;
         if (optional && !t.endsWith('?')) t += '?';
         return `${safeIdent(p.name)}: ${t}`;
@@ -200,30 +279,31 @@ function paramSignature(params) {
 
 function returnSignature(ret) {
     if (!ret || ret.length === 0) return 'nil';
-    if (ret.length === 1) return mapType(ret[0].type);
-    return '(' + ret.map(r => mapType(r.type)).join(', ') + ')';
+    if (ret.length === 1) return valueType(ret[0]);
+    return '(' + ret.map(valueType).join(', ') + ')';
 }
 
-function emitFunction(indent, fn, { isStatic = false, inModule = false, keyword = 'function', events = null } = {}) {
+function emitFunction(indent, fn, { owner, isStatic = false, inModule = false, keyword = 'function', events = null }) {
     const out = [];
-    const doc = emitSignatureDoc(indent, fn);
+    const signature = owner + pascalCase(fn.name);
+    const doc = emitSignatureDoc(indent, fn, signature);
     if (doc) out.push(doc);
 
     const sideLine = memberSideLine(indent, fn.authority);
     if (sideLine) out.push(sideLine.trimEnd());
 
     const prefix = inModule ? '' : (isStatic ? 'static ' : '');
-    out.push(`${indent}${prefix}${keyword} ${safeIdent(fn.name)}${functionSignature(fn, events)}`);
+    out.push(`${indent}${prefix}${keyword} ${safeIdent(fn.name)}${functionSignature(fn, events, signature)}`);
     return out.join('\n');
 }
 
 // The parameter list and return type of a function. Subscribe of a type with events takes
 // the name of one of them and a callback typed by the event it names.
-function functionSignature(fn, events) {
+function functionSignature(fn, events, owner) {
     if (events && fn.name === 'Subscribe') {
         return `<K extends keyof ${events}>(event_name: K, callback: ${events}[K]): function`;
     }
-    return `(${paramSignature(fn.parameters)}): ${returnSignature(fn.return)}`;
+    return `(${paramSignature(fn.parameters, owner)}): ${returnSignature(fn.return)}`;
 }
 
 // The name of the interface holding the events of a type.
@@ -252,11 +332,11 @@ function collectEvents(klass, index, seen = new Set()) {
 // optionally; any other callback may return anything, which nanos ignores.
 function eventCallbackType(event, selfType) {
     const args = (event.arguments || []).map((argument, i) =>
-        i === 0 && argument.name === 'self' ? selfType : mapType(argument.type));
+        i === 0 && argument.name === 'self' ? selfType : valueType(argument));
     const returned = (event.return || [])[0];
     let ret = 'any';
     if (returned) {
-        ret = mapType(returned.type);
+        ret = valueType(returned);
         if (ret !== 'any' && !ret.endsWith('?')) ret += '?';
     }
     return `(${args.join(', ')}) -> ${ret}`;
@@ -267,7 +347,7 @@ function eventCallbackType(event, selfType) {
 function emitEventsInterface(typeName, events, selfType) {
     const out = [`declare interface ${eventsInterfaceName(typeName)}`];
     for (const event of events.values()) {
-        const doc = emitSignatureDoc('    ', { description: event.description, parameters: event.arguments, return: event.return });
+        const doc = emitSignatureDoc('    ', { description: event.description, parameters: event.arguments, return: event.return }, typeName + pascalCase(event.name));
         if (doc) out.push(doc);
         const name = /^[A-Za-z_][A-Za-z0-9_]*$/.test(event.name) ? event.name : JSON.stringify(event.name);
         out.push(`    ${name}: ${eventCallbackType(event, selfType)}`);
@@ -278,25 +358,29 @@ function emitEventsInterface(typeName, events, selfType) {
 
 // The Subscribe a class or mixin redeclares so that, on it, it takes its own events,
 // inherited ones included, rather than only those of Entity.
-function emitEventFunctions(indent, base, events, { keyword = 'function', withStatic = false } = {}) {
+function emitEventFunctions(indent, base, events, owner, { keyword = 'function', withStatic = false } = {}) {
     const out = [];
     for (const fn of base.functions || []) {
-        if (fn.name === 'Subscribe') out.push(emitFunction(indent, fn, { keyword, events }));
+        if (fn.name === 'Subscribe') out.push(emitFunction(indent, fn, { owner, keyword, events }));
     }
     if (!withStatic) return out;
     for (const fn of base.static_functions || []) {
-        if (fn.name === 'Subscribe') out.push(emitFunction(indent, fn, { isStatic: true, events }));
+        if (fn.name === 'Subscribe') out.push(emitFunction(indent, fn, { owner, isStatic: true, events }));
     }
     return out;
 }
 
-function emitConstructor(indent, ctor) {
+// A class nanos lists as `server` or `client` can only be spawned there, while its type and its
+// other members stay reachable from the other side.
+function emitConstructor(indent, ctor, className, authority) {
     const out = [];
-    const doc = emitDoc(indent, ctor.description);
-    if (doc) out.push(doc.trimEnd());
-    const sideLine = memberSideLine(indent, ctor.authority);
+    const owner = className + pascalCase((ctor.name || '').replace(/(Default )?Constructor$/, ''));
+    const doc = emitSignatureDoc(indent, ctor, owner);
+    if (doc) out.push(doc);
+    const side = authoritySide(ctor.authority || authority);
+    const sideLine = side && side !== 'shared' ? memberSideLine(indent, side) : '';
     if (sideLine) out.push(sideLine.trimEnd());
-    out.push(`${indent}constructor(${paramSignature(ctor.parameters)})`);
+    out.push(`${indent}constructor(${paramSignature(ctor.parameters, owner)})`);
     return out.join('\n');
 }
 
@@ -313,7 +397,7 @@ const UNARY_METAS = new Set(['__unm', '__len']);
 
 function emitOperator(indent, op) {
     // Only emit operators Nebra's grammar supports. Skip __tostring, __index,
-    // __call, bitwise ops, etc. — they have no `operator <sym>` form in Nebra.
+    // __call, bitwise ops, etc. - they have no `operator <sym>` form in Nebra.
     const sym = META_TO_SYM[op.operator];
     if (!sym) return null;
     const isUnary = UNARY_METAS.has(op.operator);
@@ -350,15 +434,14 @@ const MIXINS = new Set();
 let API_INDEX = null;
 let ROOT_SPEC = null;
 
-// Every class descends from Entity, and Entity carries static functions that
-// subclasses inherit (`Character.GetAll()`), so it has to stay a class. A
-// mixin interface cannot extend a class, which would leave a mixin-typed value
-// without Entity's instance methods - `weapon: Pickable` could not call
-// `IsValid()`. Entity's instance members therefore live in an interface that
-// both the Entity class and every mixin share.
+// Every class descends from Entity, which stays a class so that `extends` and the
+// annotations of its subclasses work. A mixin interface cannot extend a class, which
+// would leave a mixin-typed value without Entity's instance methods - `weapon: Pickable`
+// could not call `IsValid()`. Entity's instance members therefore live in an interface
+// that both the Entity class and every mixin share.
 const ROOT_CLASS = 'Entity';
 const ROOT_INTERFACE = 'EntityBase';
-const OWN_TYPED_STATICS = new Set(['GetAll', 'GetByIndex']);
+const INHERITING_STATICS = new Set(['Inherit', 'GetInheritedClasses', 'GetParentClass', 'IsChildOf']);
 
 // Reads every class spec and records the names that appear as a secondary
 // base, which are exactly the types that have to become interfaces.
@@ -390,9 +473,32 @@ function emitRootInterface(klass) {
     const events = eventsInterfaceName(klass.name);
     out.push(`declare interface ${ROOT_INTERFACE}`);
     for (const p of klass.properties || []) out.push(emitProperty('    ', p));
-    for (const f of klass.functions || []) out.push(emitFunction('    ', f, { keyword: 'method', events }));
+    for (const f of klass.functions || []) out.push(emitFunction('    ', f, { owner: klass.name, keyword: 'method', events }));
     out.push('end');
     return out.join('\n');
+}
+
+function ancestors(name, index) {
+    const file = (index.Classes || {})[name];
+    const parents = file ? loadJson(`Classes/${file}`).inheritance || [] : [];
+    return new Set(parents.flatMap(parent => [parent, ...ancestors(parent, index)]));
+}
+
+// The method an entity has only if it is a `mixin`. nanos world has no class to ask IsA for, so
+// this is how `value is Pawn` finds out. Of several, the longest name is the least likely to be
+// one a package gives a method of its own.
+function distinguishingMethod(mixin, index) {
+    const own = ancestors(mixin.name, index);
+    const foreign = new Set();
+    for (const name of Object.keys(index.Classes || {})) {
+        const isRelated = name === mixin.name || ancestors(name, index).has(mixin.name);
+        if (isRelated && !own.has(name)) continue;
+        for (const fn of loadJson(`Classes/${index.Classes[name]}`).functions || []) foreign.add(fn.name);
+    }
+    return (mixin.functions || [])
+        .filter(fn => authoritySide(fn.authority) === 'shared' && !foreign.has(fn.name))
+        .map(fn => fn.name)
+        .sort((a, b) => b.length - a.length)[0];
 }
 
 // A mixin carries instance methods only - no constructor, no statics, no
@@ -412,30 +518,37 @@ function emitMixinInterface(klass) {
     if (classSide) out.push(`@side(${classSide})`);
 
     const bases = mixinInterfaceBases(klass);
+    const method = distinguishingMethod(klass, API_INDEX);
+    if (method) out.push(`@overrideIs('${isEntity} and $value.${method} ~= nil')`);
+
     let header = `declare interface ${klass.name}`;
     if (bases.length > 0) header += ` extends ${bases.join(', ')}`;
     out.push(header);
 
     for (const p of klass.properties || []) out.push(emitProperty('    ', p));
-    for (const f of klass.functions || []) out.push(emitFunction('    ', f, { keyword: 'method' }));
+    for (const f of klass.functions || []) out.push(emitFunction('    ', f, { owner: klass.name, keyword: 'method' }));
     if (events.size > 0) {
         const typed = eventsInterfaceName(klass.name);
-        out.push(...emitEventFunctions('    ', ROOT_SPEC, typed, { keyword: 'method' }));
+        out.push(...emitEventFunctions('    ', ROOT_SPEC, typed, klass.name, { keyword: 'method' }));
     }
 
     out.push('end');
     return out.join('\n');
 }
 
-// `Character.GetAll()` returns Characters, while the API documents it once on the root class as
-// returning Entities. Every entity class redeclares these with its own type.
-function ownTypedStatics(klass) {
+// nanos world has no global named Entity, only the classes descending from it, so its static
+// functions are declared on each of them. Their types name that class rather than Entity:
+// `Character.GetAll()` returns Characters. A class without a constructor, such as Player, is not
+// part of the inheriting system.
+function rootStatics(klass) {
+    const own = new Set((klass.static_functions || []).map(f => f.name));
+    const canBeInherited = (klass.constructors || []).length > 0;
     return (ROOT_SPEC.static_functions || [])
-        .filter(f => OWN_TYPED_STATICS.has(f.name))
-        .filter(f => !(klass.static_functions || []).some(own => own.name === f.name))
+        .filter(f => f.name !== 'Subscribe' && !own.has(f.name))
+        .filter(f => canBeInherited || !INHERITING_STATICS.has(f.name))
         .map(f => ({
             ...f,
-            return: (f.return || []).map(value => ({ ...value, type: value.type.replace('Entity', klass.name) })),
+            return: (f.return || []).map(value => ({ ...value, type: value.type.replace(ROOT_CLASS, klass.name) })),
         }));
 }
 
@@ -457,7 +570,7 @@ function emitClass(klass) {
     // Nanos exposes every class as a plain global call: `Player(...)` not
     // `Player.new(...)`. Override Nebra's default `ClassName.new(args)` shape
     // so `new Player(...)` lowers to what the nanos loader expects. We only
-    // emit this on classes with constructors — Base* classes (Entity, Actor,
+    // emit this on classes with constructors - Base* classes (Entity, Actor,
     // ...) are abstract bases never directly instantiated, so they don't
     // need the override and would just clutter the output.
     if ((klass.constructors || []).length > 0) {
@@ -466,16 +579,18 @@ function emitClass(klass) {
 
     // When every member of a class collapses to the same side (typical for
     // server-only classes like Database / VehicleWater, or client-only ones
-    // like Canvas / Widget3D), tag the class itself. That makes the type —
-    // and therefore `new ClassName(...)` and any reference to it — unreachable
+    // like Canvas / Widget3D), tag the class itself. That makes the type -
+    // and therefore `new ClassName(...)` and any reference to it - unreachable
     // from forbidden sides. Mixed classes (Player, Character, Entity bases)
     // stay unannotated so their type can still be passed around across sides
     // and individual server-only/client-only members are gated per-method.
     const classSide = pickClassSide(klass);
     if (classSide) out.push(`@side(${classSide})`);
 
-    let header = `declare class ${klass.name}`;
     const parents = klass.inheritance || [];
+    if (parents[0] === ROOT_CLASS) out.push(`@overrideIs('${isEntity} and $value:IsA($class)')`);
+
+    let header = `declare class ${klass.name}`;
     if (parents.length > 0 && !MIXINS.has(parents[0])) {
         header += ` extends ${parents[0]}`;
     }
@@ -483,28 +598,30 @@ function emitClass(klass) {
     if (implemented.length > 0) header += ` implements ${implemented.join(', ')}`;
     out.push(header);
 
-    for (const c of klass.constructors || []) out.push(emitConstructor('    ', c));
+    for (const c of klass.constructors || []) out.push(emitConstructor('    ', c, klass.name, classSide ? null : klass.authority));
     for (const p of klass.properties || []) out.push(emitProperty('    ', p));
     for (const p of klass.static_properties || []) out.push(emitProperty('    ', p, { isStatic: true }));
-    for (const f of klass.functions || []) out.push(emitFunction('    ', f));
-    for (const f of klass.static_functions || []) out.push(emitFunction('    ', f, { isStatic: true }));
+    for (const f of klass.functions || []) out.push(emitFunction('    ', f, { owner: klass.name }));
+    for (const f of klass.static_functions || []) out.push(emitFunction('    ', f, { owner: klass.name, isStatic: true }));
     if (descendsFromRoot) {
-        for (const f of ownTypedStatics(klass)) out.push(emitFunction('    ', f, { isStatic: true }));
+        for (const f of rootStatics(klass)) out.push(emitFunction('    ', f, { owner: klass.name, isStatic: true }));
     }
     for (const op of klass.operators || []) {
         const line = emitOperator('    ', op);
         if (line) out.push(line);
     }
     if (events.size > 0 && descendsFromRoot) {
-        out.push(...emitEventFunctions('    ', ROOT_SPEC, eventsInterfaceName(klass.name), { withStatic: true }));
+        out.push(...emitEventFunctions('    ', ROOT_SPEC, eventsInterfaceName(klass.name), klass.name, { withStatic: true }));
     }
 
     out.push('end');
     return out.join('\n');
 }
 
-// The Entity class keeps what an interface cannot carry - its static members -
-// and takes the rest from the shared root interface it implements.
+const isEntity = '(type($value) == "table" or type($value) == "userdata") and $value.IsA ~= nil';
+
+// The Entity class takes its instance members from the shared root interface it implements. It
+// has no static members, and testing against it cannot name it: see rootStatics.
 function emitRootClass(klass) {
     const out = [];
     out.push(emitEventsInterface(klass.name, collectEvents(klass, API_INDEX), klass.name));
@@ -520,11 +637,8 @@ function emitRootClass(klass) {
 
     out.push('@overrideInherit("$base.Inherit($name)", index = "index", newindex = "newindex")');
     out.push('@overrideCtor("$class($args)")');
-    out.push(`@overrideIs('(type($value) == "table" or type($value) == "userdata") and $value.IsA ~= nil and $value:IsA($class)')`);
+    out.push(`@overrideIs('${isEntity}')`);
     out.push(`declare class ${klass.name} implements ${ROOT_INTERFACE}`);
-    const events = eventsInterfaceName(klass.name);
-    for (const p of klass.static_properties || []) out.push(emitProperty('    ', p, { isStatic: true }));
-    for (const f of klass.static_functions || []) out.push(emitFunction('    ', f, { isStatic: true, events }));
     out.push('end');
     return out.join('\n');
 }
@@ -544,7 +658,7 @@ function emitStaticClass(sc, { iface = null } = {}) {
     const doc = emitDoc('', sc.description);
     if (doc) out.push(doc.trimEnd());
 
-    // StaticClasses are singleton APIs — their top-level authority is the side
+    // StaticClasses are singleton APIs - their top-level authority is the side
     // the whole API is reachable from. Both the wrapper interface AND the
     // declare-var binding get the same @side so the API is unreachable from
     // disallowed sides regardless of how it is referenced.
@@ -555,21 +669,30 @@ function emitStaticClass(sc, { iface = null } = {}) {
     for (const p of sc.static_properties || []) out.push(emitProperty('    ', p));
     for (const f of sc.static_functions || []) {
         // Inside an interface, methods are written without the `function`
-        // body — but Nebra supports `function name(...)` form for members of
+        // body - but Nebra supports `function name(...)` form for members of
         // declare interface, same as the stdlib uses. We also emit per-method
         // @side when the method's authority differs from the class default,
         // so e.g. Chat.* (top-level `both` ⇒ shared) still gates its
         // client-only / server-only methods.
-        const doc = emitSignatureDoc('    ', f);
+        const signature = sc.name + pascalCase(f.name);
+        const doc = emitSignatureDoc('    ', f, signature);
         if (doc) out.push(doc);
         const memberSide = memberSideLine('    ', f.authority);
         if (memberSide && authoritySide(f.authority) !== side) out.push(memberSide.trimEnd());
-        out.push(`    function ${safeIdent(f.name)}${functionSignature(f, events)}`);
+        out.push(`    function ${safeIdent(f.name)}${functionSignature(f, events, signature)}`);
     }
     out.push('end');
     if (side) out.push(`@side(${side})`);
     out.push(`declare ${safeIdent(sc.name)}: ${ifname}`);
     return out.join('\n');
+}
+
+// The number an enum member has in nanos world, written as `4`, `-1` or `1 << 2`.
+function enumValue(raw) {
+    const text = String(raw === undefined ? '' : raw).trim();
+    const shift = /^(\d+)\s*<<\s*(\d+)$/.exec(text);
+    if (shift) return Number(shift[1]) * 2 ** Number(shift[2]);
+    return /^-?\d+$/.test(text) ? Number(text) : null;
 }
 
 function emitEnum(name, e) {
@@ -585,7 +708,8 @@ function emitEnum(name, e) {
             const key = safeIdent(m.key || m.name);
             const memberDoc = emitDoc('    ', m.description);
             if (memberDoc) out.push(memberDoc.trimEnd());
-            out.push(`    ${key}`);
+            const value = enumValue(m.value);
+            out.push(value === null ? `    ${key}` : `    ${key} = ${value}`);
         }
     }
     out.push('end');
@@ -619,29 +743,29 @@ function main() {
 
     parts.push(section('Structs'));
     for (const [, file] of Object.entries(index.Structs || {})) {
-        parts.push(emitClass(loadJson(`Structs/${file}`)));
+        parts.push(withContracts(emitClass(loadJson(`Structs/${file}`))));
         parts.push('');
     }
 
     parts.push(section('Classes'));
     for (const [, file] of Object.entries(index.Classes || {})) {
-        parts.push(emitClass(loadJson(`Classes/${file}`)));
+        parts.push(withContracts(emitClass(loadJson(`Classes/${file}`))));
         parts.push('');
     }
 
     parts.push(section('Utility classes'));
     for (const [, file] of Object.entries(index.UtilityClasses || {})) {
-        parts.push(emitStaticClass(loadJson(`UtilityClasses/${file}`)));
+        parts.push(withContracts(emitStaticClass(loadJson(`UtilityClasses/${file}`))));
         parts.push('');
     }
 
     parts.push(section('Static classes'));
     for (const [, file] of Object.entries(index.StaticClasses || {})) {
-        parts.push(emitStaticClass(loadJson(`StaticClasses/${file}`)));
+        parts.push(withContracts(emitStaticClass(loadJson(`StaticClasses/${file}`))));
         parts.push('');
     }
 
-    // Standard libraries (math/string/table) are intentionally skipped — they
+    // Standard libraries (math/string/table) are intentionally skipped - they
     // are already covered by Nebra's built-in stdlib declarations.
 
     fs.mkdirSync(path.dirname(OUT_PATH), { recursive: true });
