@@ -1,4 +1,4 @@
---- @nanosPackage — class-level annotation that wires a handler class into
+--- @nanosPackage - class-level annotation that wires a handler class into
 --- the nanos event system. Walks the class's methods, finds the marker
 --- annotations placed by [[Event]], [[RemoteEvent]], [[PlayerEvent]],
 --- [[CharacterEvent]], [[EntityEvent]], [[Command]] and [[ConsoleCommand]],
@@ -8,7 +8,7 @@
 --- A singleton instance of the class is auto-created at file scope
 --- (`local __nanos_<ClassName> = new <ClassName>()`) so the generated
 --- callbacks can dispatch via `instance:Method(...)`. If the class has
---- side-effectful initialisation it should live in the constructor — it
+--- side-effectful initialisation it should live in the constructor - it
 --- will fire exactly once when the package file loads.
 
 export local annotation = {
@@ -16,27 +16,27 @@ export local annotation = {
     params = {}
 }
 
-local DISPATCH: { [string]: { object: string, method: string } } = {
+local DISPATCH: { [string]: { object: string?, method: string } } = {
     ["Event"]           = { object = "Events",  method = "Subscribe"        },
     ["RemoteEvent"]     = { object = "Events",  method = "SubscribeRemote"  },
     ["PlayerEvent"]     = { object = "Player",  method = "Subscribe"        },
     ["CharacterEvent"]  = { object = "Character", method = "Subscribe"      },
-    ["EntityEvent"]     = { object = "Entity",  method = "Subscribe"        },
+    ["EntityEvent"]     = { object = nil,       method = "Subscribe"        },
     ["Command"]         = { object = "Chat",    method = "Subscribe"        },
     ["ConsoleCommand"]  = { object = "Console", method = "RegisterCommand"  },
 }
 
-local function firstStringArg(ann)
-    local args = ann.args or {}
-    if #args == 0 then return nil end
-    local val = args[1].value
+local function stringArg(ann, position)
+    local arg = (ann.args or {})[position]
+    if not arg then return nil end
+    local val = arg.value
     if val and val.__kind == "StringLiteralExpr" then
         return val.value
     end
     return nil
 end
 
-local function buildSubscribe(dispatch, eventName, instExpr, methodName, markerName)
+local function buildSubscribe(object, method, eventName, instExpr, methodName, markerName)
     local actualEvent = eventName
     if markerName == "Command" then
         actualEvent = "PlayerSubmit"
@@ -55,7 +55,7 @@ local function buildSubscribe(dispatch, eventName, instExpr, methodName, markerN
     end
 
     return ir.exprStmt(ir.call(
-        ir.dotAccess(ir.nameExpr(dispatch.object), dispatch.method),
+        ir.dotAccess(ir.nameExpr(object), method),
         args
     ))
 end
@@ -74,8 +74,9 @@ export function apply(target, _args)
             local markerName = ann.name and ann.name.name or nil
             local dispatch = markerName and DISPATCH[markerName] or nil
             if dispatch then
-                local eventName = firstStringArg(ann) or ""
-                stmts[#stmts + 1] = buildSubscribe(dispatch, eventName, instExpr, methodName, markerName)
+                local eventName = stringArg(ann, 1) or ""
+                local object = dispatch.object or stringArg(ann, 2)
+                stmts[#stmts + 1] = buildSubscribe(object, dispatch.method, eventName, instExpr, methodName, markerName)
             end
         end
     end

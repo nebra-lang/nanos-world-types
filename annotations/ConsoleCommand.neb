@@ -1,4 +1,4 @@
---- @ConsoleCommand("foo") — registers a server console command via
+--- @ConsoleCommand("foo") - registers a server console command via
 --- `Console.RegisterCommand(name, callback)`. Works on both top-level
 --- functions and class methods.
 

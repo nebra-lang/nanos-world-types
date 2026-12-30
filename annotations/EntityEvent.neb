@@ -1,10 +1,12 @@
---- @EntityEvent("Destroy") — subscribes to a nanos `Entity.Subscribe(...)`
---- static-class event. Works on both top-level functions and class methods.
+--- @EntityEvent("Destroy", "Prop") subscribes to an event of an entity class, here through
+--- `Prop.Subscribe("Destroy", ...)`. It reaches the entities of that class and of every class
+--- inheriting from it. Works on both top-level functions and class methods.
 
 export local annotation = {
     targets = { "Function", "ClassMethod" },
     params = {
-        name = { type = "string", required = true }
+        name = { type = "string", required = true },
+        class = { type = "string", required = true }
     }
 }
 
@@ -12,7 +14,7 @@ export function apply(target, args)
     if target.__kind == "FunctionDecl" then
         local fnName = target.namePath[1].name
         local subscribe = ir.exprStmt(ir.call(
-            ir.dotAccess(ir.nameExpr("Entity"), "Subscribe"),
+            ir.dotAccess(ir.nameExpr(args.class), "Subscribe"),
             { ir.stringLiteral(args.name), ir.nameExpr(fnName) }
         ))
         return { target, subscribe }
@@ -20,7 +22,8 @@ export function apply(target, args)
 
     if not target.annotations then target.annotations = {} end
     table.insert(target.annotations, ir.annotation("EntityEvent", {
-        ir.stringLiteral(args.name)
+        ir.stringLiteral(args.name),
+        ir.stringLiteral(args.class)
     }))
     return target
 end

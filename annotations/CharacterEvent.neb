@@ -1,4 +1,4 @@
---- @CharacterEvent("Damage") — subscribes to a nanos
+--- @CharacterEvent("Damage") - subscribes to a nanos
 --- `Character.Subscribe(...)` static-class event. Works on both top-level
 --- functions and class methods.
 

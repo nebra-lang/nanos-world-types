@@ -1,4 +1,4 @@
---- @Event("event-name") — subscribes to a nanos `Events.Subscribe(...)`
+--- @Event("event-name") - subscribes to a nanos `Events.Subscribe(...)`
 --- event. Works on both top-level functions (emits the Subscribe call
 --- inline) and class methods (collected by [[nanosPackage]]).
 

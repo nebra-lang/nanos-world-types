@@ -1,5 +1,5 @@
---- @Command("heal") — subscribes the function/method to nanos chat's
---- `PlayerSubmit` event. The handler receives every chat message — filter
+--- @Command("heal") - subscribes the function/method to nanos chat's
+--- `PlayerSubmit` event. The handler receives every chat message - filter
 --- by inspecting the second argument (`text`) inside the body.
 ---
 --- The command name parameter is currently metadata only; it does not

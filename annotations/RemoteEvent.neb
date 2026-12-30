@@ -1,9 +1,9 @@
---- @RemoteEvent("event-name") — subscribes to a nanos
+--- @RemoteEvent("event-name") - subscribes to a nanos
 --- `Events.SubscribeRemote(...)` event.
 ---
 --- Two flavours:
 ---
---- 1) On a top-level function — emits the Subscribe call right after the
+--- 1) On a top-level function - emits the Subscribe call right after the
 ---    function. The function is passed by reference, so it receives the
 ---    event args directly:
 ---
@@ -14,7 +14,7 @@
 ---        function OnHello(player, msg) ... end
 ---        Events.SubscribeRemote("ClientHello", OnHello)
 ---
---- 2) On a class method — only re-adds the marker so the surrounding
+--- 2) On a class method - only re-adds the marker so the surrounding
 ---    [[nanosPackage]] class annotation can collect it and emit a Subscribe
 ---    call that dispatches through the auto-created instance.
 

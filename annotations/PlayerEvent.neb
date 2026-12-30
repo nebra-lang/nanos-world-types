@@ -1,4 +1,4 @@
---- @PlayerEvent("Spawn") — subscribes to a nanos `Player.Subscribe(...)`
+--- @PlayerEvent("Spawn") - subscribes to a nanos `Player.Subscribe(...)`
 --- static-class event. Works on both top-level functions and class methods.
 
 export local annotation = {
