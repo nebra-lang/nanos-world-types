@@ -50,7 +50,20 @@ does `Unsubscribe`.
 
 **Execution sides.** nanos world scripts run on the client, the server, or both. The declarations
 carry `@side(...)` markers, so calling a server-only API from a client file is a compile error
-rather than a runtime nil.
+rather than a runtime nil. The same goes for `new Character(...)`, which only the server can
+spawn, while the type and its shared methods stay available everywhere.
+
+**Options.** Functions that take a table of options or settings describe it with a
+[contract](https://nebra-lang.github.io/docs/language/contracts), such as `PropOptions`. Every
+entry is typed and documented, and a misspelled one is an error:
+
+```lua
+new Prop(location, rotation, "nanos-world::SM_Cube", { gravity_enabled = false })
+new Prop(location, rotation, "nanos-world::SM_Cube", { gravity = false })   -- error: no such option
+```
+
+These are the signatures since nanos world 1.177. Packages that still pass the options one by one
+get a compile error at each call to change.
 
 **Event annotations** in `annotations/`, which rewrite the IR at compile time so the subscription
 sits next to the handler:
@@ -66,6 +79,9 @@ That compiles to the handler plus the `Character.Subscribe("TakeDamage", onDamag
 otherwise have written by hand. Available annotations: `@Event`, `@PlayerEvent`,
 `@CharacterEvent`, `@EntityEvent`, `@RemoteEvent`, `@Command`, `@ConsoleCommand` and
 `@nanosPackage`.
+
+nanos world has no class covering every entity, so `@EntityEvent` names the one to listen on:
+`@EntityEvent("Destroy", "Prop")`. It receives the entities of every class inheriting from it too.
 
 **Inheriting entities.** A class extending an entity class goes through nanos world's
 [inheriting system](https://docs.nanos-world.com/docs/core-concepts/scripting/inheriting-classes)
@@ -111,7 +127,14 @@ class Crate extends Prop
 end
 ```
 
-`value is Crate`, `instanceof` and type patterns in `match` go through `IsA`.
+`value is Crate`, `instanceof` and type patterns in `match` go through `IsA`. The types several
+classes share, such as `Pawn` or `Vehicle`, are recognized by a method only they have.
+
+## Modules and `Index.lua`
+
+nanos world runs `Shared/Index.lua`, `Server/Index.lua` and `Client/Index.lua` itself, and
+`Package.Require` returns nothing for a file it already ran that way. Keep the entry points free of
+exports and put what other files import into modules of their own, such as `src/Shared/Types.neb`.
 
 ## Regenerating the declarations
 

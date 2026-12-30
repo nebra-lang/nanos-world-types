@@ -19,7 +19,7 @@ local projectName = projectNameFromCwd()
 print("Scaffolding nanos-world package: " .. projectName)
 
 ------------------------------------------------------------
--- nebra.toml — Nebra build config
+-- nebra.toml - Nebra build config
 ------------------------------------------------------------
 
 project.writeConfig("nebra.toml", {
@@ -39,7 +39,7 @@ project.writeConfig("nebra.toml", {
     -- nanos-world-types ships its own annotations/ directory which is
     -- auto-discovered from `nebra_modules/`. No explicit entry needed here.
     code = {
-        -- Nanos's loader uses `Package.Require("path/to/module.lua")` — the
+        -- Nanos's loader uses `Package.Require("path/to/module.lua")` - the
         -- `.lua` suffix is required by the runtime. Nebra strips any `.neb`
         -- from the source path, then `import_extension` appends `.lua`.
         import_statement = 'Package.Require(%s)',
@@ -64,7 +64,7 @@ project.writeConfig("nebra.toml", {
 })
 
 ------------------------------------------------------------
--- Package.toml — nanos-world package manifest
+-- Package.toml - nanos-world package manifest
 ------------------------------------------------------------
 
 local packageToml = [[
@@ -93,7 +93,7 @@ local packageToml = [[
     # whether to load all level entities on client - only enable it if your package needs to use level static meshes entities
     load_level_entities =   false
     # the game version (major.minor) at the time this package was created, for granting compatibility between breaking changes
-    compatibility_version = "1.157"
+    compatibility_version = "1.177"
     # packages requirements
     packages_requirements = [
 
@@ -122,10 +122,11 @@ project.writeFile("Package.toml", packageToml:format(projectName))
 local function indexNebra(side)
     return ([[
 -- %s-side entry point. Runs on the %s only.
--- This file is auto-loaded by nanos's `%s/Index.lua` convention.
+-- nanos world loads this file itself, so other files cannot import from it. Put what they
+-- share into modules next to it.
 
 print("%s: %s loaded")
-]]):format(side, side, side, side:lower(), projectName)
+]]):format(side, side, side:lower(), projectName)
 end
 
 project.writeFile("src/Server/Index.neb", indexNebra("Server"))
